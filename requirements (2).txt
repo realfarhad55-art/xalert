@@ -1,0 +1,7 @@
+# xalertbot requirements - WizardScan X-alert posting bot (standalone)
+# Install: python3 -m venv venv && venv/bin/pip install -r requirements.txt
+# Same pins as the dropbot (live VPS): python-telegram-bot 21.x (async Bot
+# API calls), telethon (own userbot session), requests (DexScreener fetches).
+python-telegram-bot>=21,<23
+telethon>=1.36
+requests>=2.28

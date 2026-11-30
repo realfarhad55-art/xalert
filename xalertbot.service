@@ -1,0 +1,18 @@
+[Unit]
+Description=WizardScan X-alert posting bot (xalertbot)
+After=network-online.target monbot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/xalertbot
+EnvironmentFile=/opt/xalertbot/.env
+ExecStart=/opt/xalertbot/venv/bin/python xalertbot.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
