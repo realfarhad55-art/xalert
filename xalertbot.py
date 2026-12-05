@@ -983,18 +983,6 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
         if lnk_text and lnk_url:
             text += f'\n🔮<a href="{lnk_url}">{lnk_text}</a>'
 
-    # REDMARKET_DEC05: 3-day motivational line (user, 2026-12-05).
-    # Every X alert (normal + champion) gets "Wao! {X}X in red market.." in
-    # ITALIC, always in English no matter the alert language. Auto-expires
-    # 2026-12-08 16:00 UTC (Dec 8, 21:00 PKT) — no redeploy needed to stop it.
-    # Placed before the promo block so the promo stays the very last line.
-    # No 🔮 in this line, so the premium-emoji mapping is untouched.
-    try:
-        if datetime.utcnow() < datetime(2026, 12, 8, 16, 0, 0):
-            text += f'\n\n<i>Wao! {x_val}X in red market..</i>'
-    except Exception:
-        pass
-
     # ── 48-hour promo link — ALWAYS the very last line ───────────────────────
     # Champion KOL / Leaderboard KOL badge aur extra links ke BAAD, ek khali
     # line chhod kar, taake post saaf aur piyari lage.
@@ -1011,6 +999,28 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
     # a full template may have rendered from the {details_link} placeholder.
     if not details_link:
         text = text.replace('🔮<a href="">Details</a>', '').replace('<a href="">Details</a>', '')
+
+    # REDMARKET_DEC05 v3: line INSIDE the paragraph — right after the call
+    # sentence ("...Clean execution. Wao! 2X in red market.."), before the
+    # MC line — in EVERY X alert (wrapped paragraph templates AND owner full
+    # templates). Insert at the end of the 2nd \n\n-block (the paragraph);
+    # fall back to appending at the end if the caption has fewer blocks.
+    # 3 days only, auto-expires 2026-12-08 16:00 UTC (Dec 8, 21:00 PKT).
+    # Always English, italic. No 🔮, premium-emoji mapping untouched.
+    try:
+        if datetime.utcnow() < datetime(2026, 12, 8, 16, 0, 0):
+            _rm_line = f'<i>Wao! {x_val}X in red market..</i>'
+            _rm_parts = text.split('\n\n', 2)
+            if len(_rm_parts) >= 3:
+                _rm_p = _rm_parts[1]
+                _rm_s = '' if _rm_p.endswith((' ', '\n', '\t')) else ' '
+                _rm_parts[1] = _rm_p + _rm_s + _rm_line
+                text = '\n\n'.join(_rm_parts)
+            else:
+                _rm_s = '' if text.endswith((' ', '\n', '\t')) else ' '
+                text += _rm_s + _rm_line
+    except Exception:
+        pass
 
     return text
 
