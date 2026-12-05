@@ -983,6 +983,18 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
         if lnk_text and lnk_url:
             text += f'\n🔮<a href="{lnk_url}">{lnk_text}</a>'
 
+    # REDMARKET_DEC05: 3-day motivational line (user, 2026-12-05).
+    # Every X alert (normal + champion) gets "Wao! {X}X in red market.." in
+    # ITALIC, always in English no matter the alert language. Auto-expires
+    # 2026-12-08 16:00 UTC (Dec 8, 21:00 PKT) — no redeploy needed to stop it.
+    # Placed before the promo block so the promo stays the very last line.
+    # No 🔮 in this line, so the premium-emoji mapping is untouched.
+    try:
+        if datetime.utcnow() < datetime(2026, 12, 8, 16, 0, 0):
+            text += f'\n\n<i>Wao! {x_val}X in red market..</i>'
+    except Exception:
+        pass
+
     # ── 48-hour promo link — ALWAYS the very last line ───────────────────────
     # Champion KOL / Leaderboard KOL badge aur extra links ke BAAD, ek khali
     # line chhod kar, taake post saaf aur piyari lage.
