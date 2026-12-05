@@ -831,13 +831,13 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
     # (full custom templates) and for the legacy auto-wrap path below.
     if badge is None:
         badge = _cached_badge(channel)  # BADGE_FRESH_NOV18
-    # VIP_DEC04: rank number as TEXT. The trailing custom-emoji rank glyph
-    # alone does not show in copied text / all clients (user: "Rank # \U0001f52e").
-    try:
-        _rank_num = int((badge or {}).get("rank") or 0)
-    except (TypeError, ValueError):
-        _rank_num = 0
-    _rank_suffix = f"#{_rank_num}" if _rank_num > 0 else "# \U0001f52e"
+    # RANKEMOJI_DEC05: rank number is a CUSTOM EMOJI, not text. The badge
+    # line keeps the 🔮 placeholder here — _build_premium_entities replaces
+    # each 🔮 with the next id from emoji_id, and send_alert appends the
+    # X-range colour rank emoji (_lead_rank_emoji / CHAMPIONS_PREMIUM_EMOJIS)
+    # at the end of that list. Writing the number as text ("#5") breaks the
+    # mapping and drops the rank emoji. Never render the rank as text.
+    _rank_suffix = "# 🔮"
     badge_html = ""
     _champ_badge_line = ""
     _lead_badge_line = ""
