@@ -175,20 +175,22 @@ def record_xray_milestone(channel, x_val, row):
     return  # X-Ray feature permanently removed upstream (core.py:1092)
 
 
-def _register_xalert_details(channel, ca, x_val):
+def _register_xalert_details(channel, ca, x_val, symbol=None):
     # XALERTBOT: the Details deep-link registry lives in the MAIN bot (its
     # /start handler reads _xalert_details_map()). xalertbot cannot write
     # the main bot's live map, so it queues a registration outbox record;
     # the main bot's outbox job inserts it (same sid) and saves
-    # xalert_details.json. The sid is deterministic (sha256 of the call
-    # key, like _register_drop_details) so the link is stable. Gap: a user
-    # tapping Details within ~1s of the post (before the outbox job runs)
-    # gets "no longer available" - same as a restart gap, accepted.
+    # xalert_details.json. DEC04: the sid is unique per call + X level +
+    # kind (sha256 of "x:<call_key>:<x_val>"), matching launchpad. Gap: a
+    # user tapping Details within ~1s of the post (before the outbox job
+    # runs) gets "no longer available" - same as a restart gap, accepted.
     call_key = f"{channel}_{ca}"
-    sid = hashlib.sha256(call_key.encode("utf-8")).hexdigest()[:12]
+    sid = hashlib.sha256(f"x:{call_key}:{x_val}".encode("utf-8")).hexdigest()[:12]
+    legacy_sid = hashlib.sha256(call_key.encode("utf-8")).hexdigest()[:12]
     _xalert_outbox_write({"type": "register_details", "channel": channel,
                           "ca": ca, "x_val": x_val, "sid": sid,
-                          "call_key": call_key})
+                          "call_key": call_key, "kind": "x",
+                          "symbol": symbol or "", "legacy_sid": legacy_sid})
     return sid
 
 
@@ -206,7 +208,15 @@ RT_SEND_TIMEOUT_SECONDS = int(os.environ.get("RT_SEND_TIMEOUT_SECONDS", "20") or
 USERBOT_SEND_TIMEOUT_SECONDS = float(os.environ.get("USERBOT_SEND_TIMEOUT_SECONDS", "6") or 6)
 USERBOT_MEDIA_TIMEOUT_SECONDS = float(os.environ.get("USERBOT_MEDIA_TIMEOUT_SECONDS", "30") or 30)
 XALERT_REQUIRE_MEDIA_AND_EMOJI = os.environ.get("XALERT_REQUIRE_MEDIA_AND_EMOJI", "1") not in ("0", "", "false", "False")
-RT_SEND_TIMEOUT_SECONDS = max(RT_SEND_TIMEOUT_SECONDS, int(USERBOT_MEDIA_TIMEOUT_SECONDS) + 130)
+# WATCH_DEC04: the outer send timeout MUST exceed the sequential chain
+# inside send_alert (warrior/champion video up to 20s + userbot media
+# upload up to 30s + text fallbacks ~12s). At the old 30s cap the outer
+# timeout fired mid-media-upload, before the media-failure fallback to
+# text could run - so a slow 18MB upload killed the alert outright and
+# the recovery pass looped forever (Goonberg 10X, token ran to 25x with
+# no post). Cap 90s, env sets 75s: media still gets its full 30s, and a
+# slow upload now falls back to text instead of losing the alert.
+RT_SEND_TIMEOUT_SECONDS = min(max(RT_SEND_TIMEOUT_SECONDS, 20), 90)
 EMOJI_FIX_ATTEMPTS = max(1, int(os.environ.get("EMOJI_FIX_ATTEMPTS", "3") or 3))
 RT_WORKER_COUNT = max(1, int(os.environ.get("RT_WORKER_COUNT", "3") or 3))
 RT_MAX_SEND_RETRIES = max(0, int(os.environ.get("RT_MAX_SEND_RETRIES", "2") or 2))
@@ -706,6 +716,63 @@ CHAMP_X_TEXTS = {
         "From @{channel}'s call at {entry} to ${symbol} reaching {current}, that's a full 100X run. The bar is set. Who's ready to raise it?"),
 }
 
+
+_POINTS_FOOT_EMOJI_ID = 6044189703362584375  # trophy before "Points:" (record tail)
+
+
+def _xalert_points_banner_ids(points):
+    """10 banner emoji IDs for this points value, from the shared
+    points_banner_ids.json (same file the record uses). Returns list of 10
+    int IDs, or None when the pack is not configured."""
+    try:
+        import json as _json
+        for _p in (os.path.join(MAIN_DATA_DIR, "points_banner_ids.json"),
+                   "/opt/bot/data/points_banner_ids.json"):
+            try:
+                with open(_p, encoding="utf-8") as _fh:
+                    _d = _json.load(_fh)
+                break
+            except Exception:
+                continue
+        else:
+            return None
+        _fill = [int(_d["fill"][str(p)]) for p in range(10, 101, 10)]
+        _empty = [int(_d["empty"][str(p)]) for p in range(10, 101, 10)]
+        if not (all(_fill) and all(_empty)):
+            return None
+        _n = max(0, min(10, int(points) // 10))
+        return [_fill[i] if i < _n else _empty[i] for i in range(10)]
+    except Exception:
+        return None
+
+
+# DEC05 (owner rule): points + 10 emojis live ONLY in the channel
+# record. X alerts must NOT carry them — tail disabled below.
+# DEC05 (owner rule): points + 10 emojis live ONLY in the channel
+# record. X alerts must NOT carry them — tail disabled below.
+def _xalert_points_tail(channel):
+    """VIP_DEC04: 'Points:' + 10 banner emojis tail (same as the record's
+    _points_tail). Bot API renders the <tg-emoji> tags natively; the userbot
+    path converts them to explicit custom-emoji entities via
+    prepare_owner_emojis. Falls back to plain 'N/100' when the banner pack
+    is not configured."""
+    try:
+        pts = min(int(get_channel_points(channel) or 0), POINTS_FOR_CHAMPION)
+    except Exception:
+        pts = 0
+    banner = ""
+    try:
+        ids = _xalert_points_banner_ids(pts)
+        if ids:
+            banner = "".join(f'<tg-emoji emoji-id="{i}">\u0001f539</tg-emoji>' for i in ids)
+    except Exception:
+        banner = ""
+    if not banner:
+        banner = f"{pts}/{POINTS_FOR_CHAMPION}"
+    # DEC05: disabled — points/emojis are record-only.
+    return ""
+
+
 # --- extracted: _champion_x_paragraph ---
 def _champion_x_paragraph(channel, badge, x_val, config=None):
     """Paragraph for a Champion KOL's X alert (2X–99X), else None."""
@@ -764,23 +831,31 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
     # (full custom templates) and for the legacy auto-wrap path below.
     if badge is None:
         badge = _cached_badge(channel)  # BADGE_FRESH_NOV18
+    # VIP_DEC04: rank number as TEXT. The trailing custom-emoji rank glyph
+    # alone does not show in copied text / all clients (user: "Rank # \U0001f52e").
+    try:
+        _rank_num = int((badge or {}).get("rank") or 0)
+    except (TypeError, ValueError):
+        _rank_num = 0
+    _rank_suffix = f"#{_rank_num}" if _rank_num > 0 else "# \U0001f52e"
     badge_html = ""
     _champ_badge_line = ""
     _lead_badge_line = ""
     if badge:
         if badge["type"] == "leaderboard":
             if x_style:
-                _lead_badge_line = f'🔮 <b><a href="https://t.me/WizardScan/136">LEAD KOL</a></b> - Rank # 🔮'
+                # WARRIOR_BADGE_XALERT_DEC01: LEAD KOL badge -> WARRIOR
+                _lead_badge_line = f'🔮 <b><a href="https://t.me/WizardScan/136">WARRIOR</a></b> - Rank {_rank_suffix}'
             else:
-                badge_html = f' <b><a href="https://t.me/WizardScan/136">LEAD KOL</a></b> - Rank # 🔮'
+                badge_html = f' <b><a href="https://t.me/WizardScan/136">WARRIOR</a></b> - Rank {_rank_suffix}'
         else:
             # Champion KOL: X alert me badge ab post ke END me alag line par jata hai
             # (links ke neeche 1 khali line, phir "🔮 CHAMP KOL - Rank # 🔮").
             _cw = "https://t.me/WizardScan/134"   # Champion KOL badge link (website link hata diya)
             if x_style:
-                _champ_badge_line = f'🔮 <b><a href="{_cw}">CHAMP KOL</a></b> - Rank # 🔮'
+                _champ_badge_line = f'🔮 <b><a href="{_cw}">CHAMP KOL</a></b> - Rank {_rank_suffix}'
             else:
-                badge_html = f' <b><a href="{_cw}">CHAMP KOL</a></b> - Rank # 🔮'
+                badge_html = f' <b><a href="{_cw}">CHAMP KOL</a></b> - Rank {_rank_suffix}'
 
     _is_full = False
     if x_style:
@@ -820,7 +895,8 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
     twitter_link = _x_alert_twitter_link(channel)
     trade_link   = _x_alert_trade_link(ca)
     dex_link     = _x_alert_dex_link(ca, chain) or "https://dexscreener.com"
-    details_link = f"{BOT_LINK}?start=details_{_register_xalert_details(channel, ca, x_val)}" if ca else f"{BOT_LINK}?start=details"
+    details_link = f"{BOT_LINK}?start=details_{_register_xalert_details(channel, ca, x_val, symbol=symbol)}" if ca else ""
+
     dev_link     = WIZARD_DEV_LINK
     kwargs = dict(channel=_display_handle(channel), x=x_val, symbol=(symbol or "TOKEN").upper(), chain=str(chain or "SOL").upper(),
                   entry=_mc_no_label(entry_fmt), current=_mc_no_label(current_fmt), ca=ca,
@@ -861,7 +937,7 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
                 links_block = (
                     f'🔮<a href="{caller_link}">Caller</a>  '
                     f'🔮<a href="{dex_link}">Chart Link</a>  '
-                    f'🔮<a href="{details_link}">Details</a>'
+                    + (f'🔮<a href="{details_link}">Details</a>' if details_link else '')
                 )
             else:
                 links_block = (
@@ -869,8 +945,8 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
                     f'🔮<a href="{twitter_link}">Twitter</a>  '
                     f'🔮<a href="{trade_link}">Trade</a>\n'
                     f'🔮<a href="{dex_link}">DEX</a>      '
-                    f'🔮<a href="{details_link}">Details</a>   '
-                    f'🔮<a href="{dev_link}">DEV</a>'
+                    + (f'🔮<a href="{details_link}">Details</a>   ' if details_link else '')
+                    + f'🔮<a href="{dev_link}">DEV</a>'
                 )
             _t = CHAMP_X_TEXTS.get(int(x_val))
             if _t:
@@ -886,12 +962,18 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
                     f"{links_block}")
         # 🏆 Champion KOL badge — post ke aakhir me (links ke neeche 2 khali
         # lines, phir 3rd line par badge). LEAD KOL badge stays 1 blank line.
+        # DEC05: no points tail in X alerts (record-only). Full templates
+        # (_is_full) are left exactly as typed.
+        _pts_tail = ""  # DEC05: points/emojis are record-only, never in X alerts
+        if "Points:" in text:
+            _pts_tail = ""
         if _champ_badge_line and "CHAMP KOL" not in text:
-            text += "\n\n\n" + _champ_badge_line
-        elif _lead_badge_line and "LEAD KOL" not in text:
-            text += "\n\n" + _lead_badge_line
+            text += (_pts_tail + "\n\n" if _pts_tail else "\n\n\n") + _champ_badge_line
+        elif _lead_badge_line and "WARRIOR" not in text:
+            text += (_pts_tail + "\n" if _pts_tail else "\n\n") + _lead_badge_line
     elif badge_html:
         text += badge_html
+        # DEC05: no points tail in X alerts (record-only)
 
     # Append owner-configured extra post links
     extra_links = config.get("extra_post_links", [])
@@ -912,6 +994,11 @@ def build_alert(channel, msg_id, x_val, chain, entry_fmt, current_fmt, ca, symbo
                     text += f'\n\n🔮 <a href="{promo["url"]}">{html.escape(promo["text"])}</a>'
             except Exception:
                 pass
+
+    # DEC04: no CA means no Details link - strip any empty Details anchor
+    # a full template may have rendered from the {details_link} placeholder.
+    if not details_link:
+        text = text.replace('🔮<a href="">Details</a>', '').replace('<a href="">Details</a>', '')
 
     return text
 
@@ -967,14 +1054,14 @@ def _x_alert_dex_link(ca, chain):
 
 # --- extracted: build_x_alert_keyboard ---
 def build_x_alert_keyboard(channel, msg_id, ca, chain, x_val=None):
-    """Caller/Twitter/Trade/DEX/Details/DEV ab inline KEYBOARD buttons nahi hain —
-    ye 6 links ab build_alert() ke andar hi post TEXT me 🔮 emoji ke saath render
-    hote hain (Telegram button labels premium emoji support nahi karte, is liye
-    text hi sahi jagah hai). Ye function ab sirf owner ke /addbutton wale
-    milestone-specific extra buttons (agar hon) return karta hai."""
+    """Caller/Twitter/Trade/DEX/Details/DEV are NOT inline keyboard
+    buttons - those 6 links render inside the post TEXT (Telegram
+    button labels do not support premium emoji, so text is the
+    right place). This function only returns the owner's
+    /addbutton milestone-specific extra buttons, if any."""
     rows = []
     if x_val is not None:
-        extra = load_config().get("milestone_buttons", {}).get(str(x_val), [])
+        extra = (load_config().get("milestone_buttons") or {}).get(str(x_val), [])
         for b in extra:
             if b.get("text") and b.get("url"):
                 rows.append([InlineKeyboardButton(b["text"], url=b["url"])])
@@ -1093,6 +1180,179 @@ def _delete_champion_video(path):
     except Exception as e:
         logger.warning(f"🎬 Champion video cache delete failed {path}: {e}")
 
+# ---- videobot handoff (XALERTBOT_VIDEOBOT_NOV30) ----
+# All ffmpeg video rendering moved to the separate videobot process
+# (/opt/videobot). The main bot only writes a small JSON request into
+# /opt/videobot/queue/ and polls for /opt/videobot/out/<id>.done.
+# If videobot is down (stale heartbeat) the caller falls back at once:
+# normal X media for champion alerts, text-only for Most Shared.
+# Nothing here ever raises: every helper returns None/False on failure.
+import time as _vb_time
+import json as _vb_json
+
+_VB_DIR = os.environ.get("VIDEOBOT_DIR", "/opt/videobot")
+_VB_QUEUE = os.path.join(_VB_DIR, "queue")
+_VB_OUT = os.path.join(_VB_DIR, "out")
+_VB_HEARTBEAT = os.path.join(_VB_DIR, "heartbeat.json")
+_PRERENDER_REQUESTED = {}  # prerender key -> (base_path, request_time)
+
+
+def _vb_write_request(kind, req_id, payload):
+    """Atomic request write into the videobot queue. Returns the path or
+    None on failure (never raises)."""
+    try:
+        os.makedirs(_VB_QUEUE, exist_ok=True)
+        req = dict(payload or {})
+        req["kind"] = kind
+        req["id"] = req_id
+        req["ts"] = _vb_time.time()
+        path = os.path.join(_VB_QUEUE, req_id + ".json")
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            _vb_json.dump(req, f)
+        os.replace(tmp, path)
+        return path
+    except Exception as e:
+        logger.warning("videobot: request write failed %s: %s", req_id, e)
+        return None
+
+
+def _vb_alive(max_age=60):
+    """True when videobot's heartbeat is fresh (written every 10s by a
+    thread, even mid-render). A stale/missing heartbeat means videobot
+    is down: callers must fall back at once, never wait."""
+    try:
+        return bool(os.path.exists(_VB_HEARTBEAT)
+                    and (_vb_time.time() - os.path.getmtime(_VB_HEARTBEAT)) < max_age)
+    except Exception:
+        return False
+
+
+async def _vb_wait(req_id, timeout):
+    """Poll for /opt/videobot/out/<req_id>.done up to timeout seconds.
+    Returns the finished .mp4 path, or None (timeout / render error /
+    videobot down). Never raises. Consumes the .done file."""
+    done_path = os.path.join(_VB_OUT, req_id + ".done")
+    deadline = _vb_time.time() + float(timeout or 0)
+    while _vb_time.time() < deadline:
+        try:
+            if os.path.exists(done_path):
+                with open(done_path, encoding="utf-8") as f:
+                    st = _vb_json.load(f) or {}
+                try:
+                    os.remove(done_path)
+                except Exception:
+                    pass
+                if st.get("ok") and st.get("path") and os.path.exists(st["path"]):
+                    return st["path"]
+                logger.warning("videobot: render failed %s: %s", req_id, st.get("error"))
+                return None
+        except Exception as e:
+            logger.warning("videobot: wait read failed %s: %s", req_id, e)
+            return None
+        await asyncio.sleep(2)
+    logger.warning("videobot: wait timed out %s after %ss", req_id, timeout)
+    return None
+
+
+def _vb_base_req_id(key):
+    return "base-" + "-".join(str(p) for p in key)
+
+
+def _vb_route_for_level(x_val):
+    """Same champion video routing the main bot used (mirror of
+    _champion_video_try_send + champion_prerender_job). Returns
+    (renderer, route-dict) or None when the level has no video."""
+    try:
+        x = int(x_val)
+    except (TypeError, ValueError):
+        return None
+    if x in (2, 5, 10):
+        return ("gauge", {"tier": "red"})
+    if x == 20:
+        return ("rocket", {"tier": "blue"})
+    if x == 30:
+        return ("cyber", {"tier": "orange"})
+    if x == 40:
+        return ("trio", {"design": "matrix", "color": "green"})
+    if x == 50:
+        return ("trio", {"design": "orbit", "color": "green"})
+    if x == 60:
+        return ("trio", {"design": "area", "color": "purple"})
+    if x in (80, 90):
+        return ("trio", {"design": "area", "color": "green"})
+    if x >= 100:
+        return ("trio", {"design": "area", "color": "bw"})
+    return None
+
+
+async def _vb_champ_final(channel, x_val, chain, entry_fmt, cur_fmt, ca, symbol, stats, avatar):
+    """Ask videobot for the final champion alert video. Returns the .mp4
+    path or None (videobot down / timeout / render error -> caller falls
+    back to normal X media). Never raises."""
+    try:
+        routed = _vb_route_for_level(x_val)
+        if not routed:
+            return None
+        renderer, route = routed
+        if not _vb_alive():
+            logger.warning("videobot: heartbeat stale, champion video skipped @%s %sx", channel, x_val)
+            return None
+        stats = stats or {}
+        req_id = "champ-%s-%sx-%d" % (str(channel).lstrip("@").lower(), int(float(x_val)), int(_vb_time.time() * 1000) % 100000)
+        avatar_file = None
+        try:
+            if avatar and os.path.exists(avatar):
+                avatar_file = os.path.basename(avatar)
+        except Exception:
+            avatar_file = None
+        payload = {"renderer": renderer, "tier": route.get("tier"),
+                   "design": route.get("design"), "color": route.get("color"),
+                   "x_val": int(float(x_val)), "channel": str(channel),
+                   "symbol": str(symbol or "TOKEN"), "chain": str(chain or "SOL"),
+                   "entry_fmt": entry_fmt, "cur_fmt": cur_fmt,
+                   "ca": ca, "stats": {"rank": int(stats.get("rank", 1) or 1),
+                                       "points": int(stats.get("points", 0) or 0),
+                                       "calls": int(stats.get("calls", 0) or 0),
+                                       "win_rate": str(stats.get("win_rate", "0%"))},
+                   "avatar_file": avatar_file}
+        if _vb_write_request("champ_final", req_id, payload) is None:
+            return None
+        return await _vb_wait(req_id, 120)
+    except Exception as e:
+        logger.warning("videobot: champ_final failed @%s %sx: %s", channel, x_val, e)
+        return None
+
+async def _vb_warrior(channel, x_val, rank, avatar):
+    """Ask videobot for the Warrior KOL video (WARRIOR_VIDEO_DEC01).
+    Returns the .mp4 path or None (not a warrior milestone / videobot
+    down / timeout / render error -> caller falls back to normal X
+    media). Never raises."""
+    try:
+        if int(float(x_val)) not in WARRIOR_MILESTONES:
+            return None
+        if not _vb_alive():
+            logger.warning("videobot: heartbeat stale, warrior video skipped @%s %sx", channel, x_val)
+            return None
+        req_id = "warrior-%s-%sx-%d" % (str(channel).lstrip("@").lower(), int(float(x_val)), int(_vb_time.time() * 1000) % 100000)
+        avatar_file = None
+        try:
+            if avatar and os.path.exists(avatar):
+                avatar_file = os.path.basename(avatar)
+        except Exception:
+            avatar_file = None
+        payload = {"x_val": int(float(x_val)), "channel": str(channel),
+                   "rank": int(rank or 1), "avatar_file": avatar_file}
+        if _vb_write_request("warrior", req_id, payload) is None:
+            return None
+        return await _vb_wait(req_id, 120)
+    except Exception as e:
+        logger.warning("videobot: warrior failed @%s %sx: %s", channel, x_val, e)
+        return None
+
+
+# ---- champion base pre-render (CHAMPION_VIDEO_FINAL_NOV10) ----
+
 # --- extracted: _champion_video_try_send ---
 async def _champion_video_try_send(bot, channel, x_val, chain, entry_fmt, current_fmt,
                                    ca, symbol, badge, text, keyboard, emoji_id, pack):
@@ -1104,7 +1364,6 @@ async def _champion_video_try_send(bot, channel, x_val, chain, entry_fmt, curren
     # the alert still posts with normal X media (or parks if none is set).
     path = None
     try:
-        import champion_video
         stats = _champion_video_stats(channel, badge)
         _av = os.path.join(_dp("avatars"), f"{str(channel).lstrip('@').lower()}.jpg")
         avatar = _av if os.path.exists(_av) else None
@@ -1113,129 +1372,10 @@ async def _champion_video_try_send(bot, channel, x_val, chain, entry_fmt, curren
         # 40+ green trio: 40 matrix green, 50 orbit green, 60-90 area purple,
         # 100+ area bw). Other champion levels return False here ->
         # normal X media path below.
-        if x_val in (2, 5, 10):
-            _bp = None
-            try:
-                import time as _time
-                _tier = champion_video.tier_for(x_val)
-                _cand = champion_video.base_path_for(_tier, x_val)
-                if os.path.exists(_cand) and (_time.time() - os.path.getmtime(_cand)) < 1800:
-                    _bp = _cand
-            except Exception:
-                _bp = None
-            path = await champion_video.champion_alert_video(
-                channel=channel, x_val=x_val, chain=chain, entry_fmt=entry_fmt,
-                cur_fmt=current_fmt, ca=ca, symbol=symbol, stats=stats,
-                avatar_path=avatar, base_path=_bp)
-        elif x_val == 20:
-            entry_mc = champion_video._parse_mc(entry_fmt)
-            now_mc = champion_video._parse_mc(current_fmt)
-            if entry_mc and not now_mc:
-                now_mc = entry_mc * float(x_val)
-            elif now_mc and not entry_mc:
-                entry_mc = now_mc / float(x_val)
-            import time as _time
-            _out_dir = os.environ.get("CHAMP_VIDEO_DIR", "/tmp")
-            os.makedirs(_out_dir, exist_ok=True)
-            out_path = os.path.join(
-                _out_dir,
-                f"champ-rocket-{int(x_val)}x-{int(_time.time() * 1000) % 100000}.mp4")
-            import champion_rocket_neon
-            # ROCKET_CYBER_PRERENDER_NOV12: use a pre-rendered rocket base
-            # when one exists and is fresh (warm path ~14s); else cold render.
-            _bp = None
-            try:
-                _cand = champion_rocket_neon.rocket_base_path_for("blue", x_val)
-                if os.path.exists(_cand) and (_time.time() - os.path.getmtime(_cand)) < 1800:
-                    _bp = _cand
-            except Exception:
-                _bp = None
-            _kw = dict(kol_name=channel, x_val=x_val, symbol=symbol, chain=chain,
-                       entry_mc=entry_mc, now_mc=now_mc, rank=stats.get("rank", 1),
-                       points=stats.get("points", 0), calls=stats.get("calls", 0),
-                       win_rate=stats.get("win_rate", "0%"), avatar_path=avatar,
-                       out_path=out_path, crf=18, preset="veryfast", base_path=_bp)
-            path = await asyncio.to_thread(
-                champion_rocket_neon.build_rocket_video, **_kw)
-        elif x_val == 30:
-            entry_mc = champion_video._parse_mc(entry_fmt)
-            now_mc = champion_video._parse_mc(current_fmt)
-            if entry_mc and not now_mc:
-                now_mc = entry_mc * float(x_val)
-            elif now_mc and not entry_mc:
-                entry_mc = now_mc / float(x_val)
-            import time as _time
-            _out_dir = os.environ.get("CHAMP_VIDEO_DIR", "/tmp")
-            os.makedirs(_out_dir, exist_ok=True)
-            out_path = os.path.join(
-                _out_dir,
-                f"champ-cyber-30x-{int(_time.time() * 1000) % 100000}.mp4")
-            import champion_cyberhud_orange
-            # ROCKET_CYBER_PRERENDER_NOV12: use a pre-rendered cyber base
-            # when one exists and is fresh (warm path ~15s); else cold render.
-            _bp = None
-            try:
-                _cand = champion_cyberhud_orange.cyber_base_path_for("orange", x_val)
-                if os.path.exists(_cand) and (_time.time() - os.path.getmtime(_cand)) < 1800:
-                    _bp = _cand
-            except Exception:
-                _bp = None
-            _kw = dict(kol_name=channel, x_val=x_val, symbol=symbol, chain=chain,
-                       entry_mc=entry_mc, now_mc=now_mc, rank=stats.get("rank", 1),
-                       points=stats.get("points", 0), calls=stats.get("calls", 0),
-                       win_rate=stats.get("win_rate", "0%"), avatar_path=avatar,
-                       out_path=out_path, crf=18, preset="veryfast", base_path=_bp)
-            path = await asyncio.to_thread(
-                champion_cyberhud_orange.build_cyber_video, entry="slam", **_kw)
-        elif x_val in CHAMPION_VIDEO_LEVELS and x_val >= 40:
-            # # CHAMPION_TRIO_ROUTING_NOV11: green trio renderer.
-            # 40 matrix green, 50 orbit green, 60 area purple,
-            # 80/90 area GREEN (old theme, Nov 14 2026 owner ref video),
-            # 100+ area bw.
-            if x_val == 40:
-                _design, _color = "matrix", "green"
-            elif x_val == 50:
-                _design, _color = "orbit", "green"
-            elif x_val == 60:
-                _design, _color = "area", "purple"
-            elif x_val in (80, 90):
-                # OLD_THEME_80_90_NOV14: 80x/90x use the green area look
-                # from the owner's reference 80x video, not purple.
-                _design, _color = "area", "green"
-            else:  # 100+
-                _design, _color = "area", "bw"
-            entry_mc = champion_video._parse_mc(entry_fmt)
-            now_mc = champion_video._parse_mc(current_fmt)
-            if entry_mc and not now_mc:
-                now_mc = entry_mc * float(x_val)
-            elif now_mc and not entry_mc:
-                entry_mc = now_mc / float(x_val)
-            import time as _time
-            _out_dir = os.environ.get("CHAMP_VIDEO_DIR", "/tmp")
-            os.makedirs(_out_dir, exist_ok=True)
-            out_path = os.path.join(
-                _out_dir,
-                f"champ-trio-{int(x_val)}x-{int(_time.time() * 1000) % 100000}.mp4")
-            import champion_green_trio
-            # TRIO_PRERENDER_NOV12: use a pre-rendered trio base when one
-            # exists and is fresh (warm path ~16s); else cold render.
-            _bp = None
-            try:
-                _cand = champion_green_trio.trio_base_path_for(_design, _color, x_val)
-                if os.path.exists(_cand) and (_time.time() - os.path.getmtime(_cand)) < 1800:
-                    _bp = _cand
-            except Exception:
-                _bp = None
-            _kw = dict(design=_design, x_val=x_val, color=_color,
-                       kol_name=channel, symbol=symbol, chain=chain,
-                       entry_mc=entry_mc, now_mc=now_mc, rank=stats.get("rank", 1),
-                       points=stats.get("points", 0), calls=stats.get("calls", 0),
-                       win_rate=stats.get("win_rate", "0%"), avatar_path=avatar,
-                       out_path=out_path, crf=18, preset="veryfast", base_path=_bp)
-            path = await asyncio.to_thread(
-                champion_green_trio.build_green_video, **_kw)
-        else:
-            return False, None, False
+        # XALERTBOT_VIDEOBOT_NOV30: final video renders in videobot.
+        # Non-video levels return None from _vb_champ_final -> normal alert.
+        path = await _vb_champ_final(
+            channel, x_val, chain, entry_fmt, current_fmt, ca, symbol, stats, avatar)
     except Exception as e:
         logger.warning(f"🎬 Champion video build error @{channel} {x_val}x: {e}")
         path = None
@@ -1301,6 +1441,98 @@ async def _champion_video_try_send(bot, channel, x_val, chain, entry_fmt, curren
     # All sends failed — delete the generated video so the cache does not pile up.
     _delete_champion_video(path)
     return False, None, False
+
+async def _warrior_video_try_send(bot, channel, x_val, chain, entry_fmt, current_fmt,
+                                  ca, symbol, badge, text, keyboard, emoji_id, pack):
+    """Returns (posted, post_id, needs_emoji_fix). Never raises.
+    Warrior video (WARRIOR_VIDEO_DEC01): only at WARRIOR_MILESTONES for a
+    Warrior (badge type "leaderboard"). Video is 1536x588, 6s.
+    On any failure returns (False, None, False) so the caller falls back
+    to the normal X media (a warrior video must never block an alert)."""
+    path = None
+    try:
+        rank = int(badge.get("rank", 1) or 1)
+        _av = os.path.join(_dp("avatars"), f"{str(channel).lstrip('@').lower()}.jpg")
+        avatar = _av if os.path.exists(_av) else None
+        path = await _vb_warrior(channel, x_val, rank, avatar)
+    except Exception as e:
+        logger.warning(f"🎬 Warrior video build error @{channel} {x_val}x: {e}")
+        path = None
+    if not path or not os.path.exists(path):
+        logger.warning(f"🎬 Warrior video unavailable @{channel} {x_val}x — normal alert will be sent")
+        return False, None, False
+
+    # 1) Userbot: video + premium emojis + buttons ek hi send me (no edit/pencil)
+    # Round-robin across 2 accounts + failover
+    _ub_clients = _userbot_clients()
+    if _ub_clients and emoji_id:
+        try:
+            from telethon.extensions.html import parse as tl_html_parse
+            from telethon.tl.types import DocumentAttributeVideo
+            _txt, _explicit = prepare_owner_emojis(text)
+            plain_text, base_ents = tl_html_parse(_txt)
+            if len(plain_text) <= 1024:
+                all_ents = _build_premium_entities(plain_text, base_ents, emoji_id,
+                                                   forced_pack=pack, explicit=_explicit)
+                _picked = _pick_userbot()
+                _ordered = [_picked] + [cl for cl in _ub_clients if cl is not _picked]
+                sent = None
+                for _ub in _ordered:
+                    try:
+                        sent = await asyncio.wait_for(
+                            _ub.send_file(
+                                TARGET_CHANNEL, path, caption=plain_text,
+                                formatting_entities=all_ents,
+                                buttons=_ptb_keyboard_to_tl(keyboard),
+                                attributes=[DocumentAttributeVideo(
+                                    duration=6, w=1536, h=588, supports_streaming=True)],
+                                supports_streaming=True, force_document=False),
+                            timeout=USERBOT_MEDIA_TIMEOUT_SECONDS)
+                        break
+                    except Exception as _se:
+                        logger.warning(f"🎬 Warrior video send failed on one client: {_se}")
+                        continue
+                if sent is not None:
+                    _pid = sent.id
+                    # WARRIOR_MSGID_DEC02: Telethon send_file can return a small
+                    # outbox id (e.g. 282) instead of the real channel post id
+                    # (130xxx). Resolve the real id from the channel's latest msg.
+                    try:
+                        _latest = await _ub.get_messages(TARGET_CHANNEL, limit=1)
+                        if _latest and getattr(_latest[0], "id", None):
+                            _lid = _latest[0].id
+                            if _lid != _pid and _lid > 1000:
+                                _pid = _lid
+                    except Exception:
+                        pass
+                    logger.info(f"🎬 Warrior video sent by userbot: @{channel} {x_val}x "
+                                f"rank={badge.get('rank')} msg_id={_pid}")
+                    _delete_champion_video(path)
+                    return True, _pid, False
+        except Exception as e:
+            logger.warning(f"🎬 Warrior video userbot send failed @{channel}: "
+                           f"{type(e).__name__}: {e} — trying Bot API")
+
+    # 2) Bot API fallback (premium emoji baad me userbot edit se lagte hain)
+    if not _BOT_CHANNEL_FORBIDDEN["v"]:
+        try:
+            with open(path, "rb") as fh:
+                m = await bot.send_video(
+                    TARGET_CHANNEL, video=fh, caption=text, parse_mode="HTML",
+                    reply_markup=keyboard, width=1536, height=588, duration=6,
+                    supports_streaming=True)
+            logger.info(f"🎬 Warrior video sent by bot: @{channel} {x_val}x "
+                        f"rank={badge.get('rank')} msg_id={m.message_id}")
+            _delete_champion_video(path)
+            return True, m.message_id, True
+        except Exception as e:
+            if "not a member" in str(e).lower() or "forbidden" in str(e).lower():
+                _BOT_CHANNEL_FORBIDDEN["v"] = True
+            logger.warning(f"🎬 Warrior video bot send failed @{channel}: {e}")
+    # All sends failed — delete the generated video so the cache does not pile up.
+    _delete_champion_video(path)
+    return False, None, False
+
 
 # --- extracted: LEAD_RANK_EMOJIS_BY_X ---
 LEAD_RANK_EMOJIS_BY_X = [
@@ -1372,12 +1604,10 @@ async def send_alert(bot, channel, msg_id, x_val, chain, entry_fmt, current_fmt,
     _blocked_deleted = bool(ca) and _is_deleted_blocked(tracked_calls.get(f"{channel}_{ca}"))
     # Compute badge once, pass to build_alert + emoji list
     badge    = _cached_badge(channel)  # BADGE_FRESH_NOV18
-    # Champion KOLs: only 2x, 5x, 8x, 10x get a posted alert (with video).
-    # Any other X (3x, 4x, 6x, 7x, 9x, 12x, ...) is recorded (points /
-    # rankings) but NOT posted for a champion. Normal KOLs are unaffected.
-    if (badge and badge.get("type") == "champions"
-            and x_val not in CHAMPION_MILESTONES):
-        record_only = True
+    # CHAMP_FULL_DEC02: champions now post ALL normal X levels like normal
+    # KOLs (user Dec 2). Video at CHAMPION_VIDEO_LEVELS, normal media where
+    # set, else park (existing hold rule). Old gate (record_only for
+    # non-CHAMPION_MILESTONES) removed.
     # ── REAL-TIME POST RULE ───────────────────────────────────────────────────
     # X alerts must NEVER be held just because media is missing. If media is
     # configured, use it; otherwise send the same alert as text immediately.
@@ -1454,13 +1684,42 @@ async def send_alert(bot, channel, msg_id, x_val, chain, entry_fmt, current_fmt,
     # Lead KOL / baaqi KOLs yahan se guzar jaate hain, kuch nahi badalta.
     # Video na bane to posted False rehta hai -> neeche normal alert jati hai.
     if badge and badge.get("type") == "champions":
-        _cv_ok, _cv_id, _cv_fix = await _champion_video_try_send(
-            bot, channel, x_val, chain, entry_fmt, current_fmt, ca, symbol,
-            badge, text, keyboard, emoji_id, pack)
+        # PERM_DEC04: text alert first. The champion video used to block
+        # the alert for up to 120s (_vb_wait). Cap it at 20s (a warm-base
+        # render is ~12s); if it is not ready, fall through to the normal
+        # text/media post immediately instead of parking the alert.
+        try:
+            _cv_ok, _cv_id, _cv_fix = await asyncio.wait_for(
+                _champion_video_try_send(
+                    bot, channel, x_val, chain, entry_fmt, current_fmt, ca, symbol,
+                    badge, text, keyboard, emoji_id, pack),
+                timeout=20)
+        except asyncio.TimeoutError:
+            logger.warning(f"🎬 Champion video timed out (20s) @{channel} {x_val}x — posting text alert first")
+            _cv_ok, _cv_id, _cv_fix = False, None, False
         if _cv_ok:
             posted          = True
             wizard_post_id  = _cv_id
             needs_emoji_fix = _cv_fix
+    # ── 🎬 Warrior KOL video (WARRIOR_VIDEO_DEC01, badge type "leaderboard") ──
+    # Warrior (rank 1-10) at a warrior milestone gets the pre-made
+    # warrior video instead of the normal X media. Video na bane to
+    # posted False rehta hai -> neeche normal alert jati hai.
+    if badge and badge.get("type") == "leaderboard":
+        # PERM_DEC04: same 20s cap as champion video — never block the alert.
+        try:
+            _wv_ok, _wv_id, _wv_fix = await asyncio.wait_for(
+                _warrior_video_try_send(
+                    bot, channel, x_val, chain, entry_fmt, current_fmt, ca, symbol,
+                    badge, text, keyboard, emoji_id, pack),
+                timeout=20)
+        except asyncio.TimeoutError:
+            logger.warning(f"🎬 Warrior video timed out (20s) @{channel} {x_val}x — posting text alert first")
+            _wv_ok, _wv_id, _wv_fix = False, None, False
+        if _wv_ok:
+            posted          = True
+            wizard_post_id  = _wv_id
+            needs_emoji_fix = _wv_fix
     # (d) fallback visibility: a champion alert whose video failed (or
     # which has no video level) AND no normal media exists will park in
     # the hold branch below — the warning there names the level.
@@ -1679,6 +1938,20 @@ async def send_alert(bot, channel, msg_id, x_val, chain, entry_fmt, current_fmt,
             milestone_posts[call_key] = {}
         milestone_posts[call_key][str(x_val)] = wizard_post_id
         _save_milestone_posts()
+        # DUP_RECOVERY_GUARD_DEC01: record this post locally
+        # so the recovery pass never re-posts it even when
+        # the main bot milestone_posts.json is stale (outbox
+        # lag / blocked main bot). Pruned to a 30-min window.
+        try:
+            _rp = _state.setdefault("recent_posts", {})
+            _rp[f"{call_key}:{x_val}"] = time.time()
+            _cut = time.time() - 1800
+            for _k in [k for k, v in _rp.items()
+                      if float(v or 0) < _cut]:
+                _rp.pop(_k, None)
+            _xalert_state_save()
+        except Exception:
+            pass
 
     # Permanent X-Ray record for this channel + milestone
     try:
@@ -2578,6 +2851,10 @@ X_MILESTONES = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 18, 20, 22, 25, 28,
 
 # --- extracted: CHAMPION_MILESTONES ---
 CHAMPION_MILESTONES = [2, 5, 8, 10, 15, 20, 22, 25, 28, 30, 35, 40, 45, 50, 55, 60, 65, 75, 80, 90, 100, 150, 200, 250, 300, 500, 600, 700, 800, 900, 1000]
+# Warrior KOL video milestones (WARRIOR_VIDEO_DEC01): 2x, 5x, then
+# 10x-100x in steps of 5. Only a Warrior (badge "leaderboard") at
+# one of these levels gets the pre-made warrior video.
+WARRIOR_MILESTONES = [2, 5, 8, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100]  # WARRIOR_8X_DEC01
 
 # --- extracted: CHAMPION_VIDEO_LEVELS ---
 CHAMPION_VIDEO_LEVELS = (2, 5, 10, 20, 30, 40, 50, 60, 80, 90, 100, 150, 200, 250, 300, 500, 600, 700, 800, 900, 1000)
@@ -2587,10 +2864,16 @@ MAX_MILESTONE = 1_000
 
 # --- extracted: SUPPORTED_CHAINS ---
 SUPPORTED_CHAINS = {"ethereum": "ETH", "bsc": "BNB", "base": "BASE", "solana": "SOL",
+                    "hyperliquid": "HYPERLIQUID",
+                    "monad": "MONAD",
+                    "elysium": "ELYSIUM",
                     "robinhood": "RH", "ton": "TON", "arc": "ARC"}
 
 # --- extracted: CHAIN_TO_DEXPATH ---
 CHAIN_TO_DEXPATH = {"SOL": "solana", "ETH": "ethereum", "BNB": "bsc", "BASE": "base",
+                    "HYPERLIQUID": "hyperliquid",
+                    "MONAD": "monad",
+                    "ELYSIUM": "elysium",
                     "RH": "robinhood", "TON": "ton", "ARC": "arc"}
 
 # --- extracted: LEADERBOARD_PREMIUM_EMOJIS ---
@@ -2677,6 +2960,9 @@ EMOJI_PACKS = [
             "RH":   5818717423699763201,
             "TON":  5816609367851542120,
             "ARC":  5861777584693453399,
+            "HYPERLIQUID": 5794141595062248002,
+            "MONAD": 5794026919435444232,
+            "ELYSIUM": 5796375416142832264,
         },
     },
     {   # BLUE pack — 11X aur us se upar wali X alerts ke liye.
@@ -2701,6 +2987,9 @@ EMOJI_PACKS = [
             "RH":   5866254272055747007,
             "TON":  5866181502424850828,
             "ARC":  5866195366579281407,
+            "HYPERLIQUID": 5796387682569430149,
+            "MONAD": 5796146000464716667,
+            "ELYSIUM": 5796195555797377118,
         },
     },
 ]
@@ -2729,6 +3018,9 @@ X76_PACK = {
         "TON":  5922492423505715776,
         "ARC":  5926935975195320004,
     },
+    "HYPERLIQUID": 5793924836652753534,
+    "MONAD": 5794374184721195819,
+    "ELYSIUM": 5796291578381214635,
 }
 
 # --- extracted: X_PACK_RULES ---
@@ -3946,7 +4238,7 @@ def _build_premium_entities(plain_text, base_entities, emoji_ids, forced_pack=No
     #   non_badge_ids — consumed by regular template 🔮s via pos_index
     #   badge_ids     — reserved for the rank 🔮, never consumed by template 🔮s
     _badge_type = None
-    if 'LEAD KOL - Rank #' in plain_text:
+    if 'LEAD KOL - Rank #' in plain_text or 'WARRIOR - Rank #' in plain_text:  # WARRIOR_EMOJI_XALERT_DEC01
         _badge_type = 'leaderboard'
     elif 'CHAMP KOL - Rank #' in plain_text:
         _badge_type = 'champion'
@@ -4060,7 +4352,7 @@ def _build_premium_entities(plain_text, base_entities, emoji_ids, forced_pack=No
                 eid = badge_ids[0]
 
             elif (_badge_type == 'leaderboard' and len(badge_ids) >= 2
-                  and rest.lstrip(' ').startswith('LEAD KOL')):
+                  and rest.lstrip(' ').startswith(('LEAD KOL', 'WARRIOR'))):  # WARRIOR_EMOJI_XALERT_DEC01
                 # "🔮 LEAD KOL - Rank # 🔮" → leading badge emoji = pack crystal
                 # (MC line wali hi crystal, X range ke color me)
                 eid = badge_ids[0]
@@ -5255,8 +5547,17 @@ def _xalert_reload_main_data(force=False):
         if force or mt != _mtimes["posts"]:
             d = load_json(p, {})
             if isinstance(d, dict):
-                milestone_posts = d
-                _posts_snapshot = {k: dict(v) for k, v in d.items()}
+                # DUP_POSTS_MERGE_DEC01: MERGE disk + memory, never overwrite. Our
+                # in-memory posts were recorded by send_alert and emitted to the
+                # outbox, but the main bot may not have applied them to disk yet.
+                # A blind overwrite wipes them and the recovery pass re-posts
+                # -> DUPLICATE champion alerts. Snapshot = merged (in-memory
+                # posts were already emitted when first recorded).
+                merged = {k: dict(v) for k, v in d.items()}
+                for _k, _v in milestone_posts.items():
+                    merged.setdefault(_k, {}).update(_v)
+                milestone_posts = merged
+                _posts_snapshot = {k: dict(v) for k, v in merged.items()}
             _mtimes["posts"] = mt
     except Exception:
         pass
@@ -5266,8 +5567,13 @@ def _xalert_reload_main_data(force=False):
         if force or mt != _mtimes["times"]:
             d = load_json(p, {})
             if isinstance(d, dict):
-                milestone_times = d
-                _times_snapshot = {k: dict(v) for k, v in d.items()}
+                # DUP_POSTS_MERGE_DEC01: same merge as milestone_posts (same
+                # outbox flow, same blind-overwrite wipe risk).
+                merged = {k: dict(v) for k, v in d.items()}
+                for _k, _v in milestone_times.items():
+                    merged.setdefault(_k, {}).update(_v)
+                milestone_times = merged
+                _times_snapshot = {k: dict(v) for k, v in merged.items()}
             _mtimes["times"] = mt
     except Exception:
         pass
@@ -5301,7 +5607,11 @@ def _xalert_state_load():
     d = load_json(XALERT_STATE_FILE, {})
     if isinstance(d, dict):
         _state = {"claims": d.get("claims", {}) or {},
-                  "intake_offset": d.get("intake_offset", 0) or 0}
+                  "intake_offset": d.get("intake_offset", 0) or 0,
+                  # DUP_RECOVERY_GUARD_DEC01: recently posted
+                  # (call_key:x_val -> unix ts), so the recovery
+                  # pass never re-posts a milestone just posted.
+                  "recent_posts": d.get("recent_posts", {}) or {}}
 
 
 def _xalert_state_save():
@@ -5412,6 +5722,20 @@ async def _xalert_send_posted(bot, call_key, call, x_val, cur_fmt, record_only):
     except Exception as e:
         logger.warning(f"xalert: send_alert failed {x_val}X {call_key}: {e}")
         return False
+    if res == "silent":
+        # VIP_DEC04: a silent record is NOT a post — return the marker so
+        # the caller logs "recorded (silent)" instead of the misleading
+        # "posted 4X" line (BAGENT 4x, Dec 04).
+        try:
+            _record_milestone_time(call_key, x_val)
+        except Exception:
+            pass
+        if x_val >= 2:
+            try:
+                await _hs_on_call_hit(bot, call.get("channel", ""), call_key, x_val)
+            except Exception as e:
+                logger.warning(f"xalert: hot streak hook failed {call_key}: {e}")
+        return "silent"
     if res:
         try:
             _record_milestone_time(call_key, x_val)
@@ -5428,6 +5752,7 @@ async def _xalert_send_posted(bot, call_key, call, x_val, cur_fmt, record_only):
 
 async def _xalert_process_entry(bot, entry):
     """One monbot queue entry: GUARD + seal (via main bot) + post."""
+    # XALERTBOT_CURMC_NOV30
     try:
         if not isinstance(entry, dict):
             return False
@@ -5443,19 +5768,73 @@ async def _xalert_process_entry(bot, entry):
             return False
         queue_key = f"{call_key}:{x_val}:x"
         claim = _xalert_claim_get(queue_key)
+        # GUARD_DEC04: discards so far for this level (the "sealing" set
+        # below overwrites the claim record, so remember it first).
+        try:
+            _prev_discards = int((claim or {}).get("discards", 0) or 0)
+        except (TypeError, ValueError):
+            _prev_discards = 0
         if claim and claim.get("state") == "posted":
+            return False
+        # DUP_POSTING_GUARD_DEC01: another sender is already posting this
+        # level (claim set to "posting" just before its send). Skip it.
+        if claim and claim.get("state") == "posting" and time.time() - float(claim.get("at", 0) or 0) < 180:
             return False
         _xalert_reload_main_data()
         call = tracked_calls.get(call_key)
         if not call:
             return False
-        if x_val in sent_milestones.get(call_key, set()):
-            # Sealed already. If it was never posted, the recovery pass
-            # re-posts it (claims file); here we just skip the queue entry.
-            return False
+        # SEAL_RETRY_POISON_DEC02: use a fresh disk read here, NOT the
+        # in-memory sent_milestones set. _xalert_reload_main_data re-adds
+        # un-acked pending seals to that set, so a level whose seal ack
+        # timed out looks 'already sealed' on the retry pass and gets
+        # marked 'posted' without ever posting. Only a level truly sealed
+        # on disk counts as already-sent.
+        if _xalert_seal_visible(call_key, x_val):
+            # Sealed already. Only skip it when it was REALLY posted
+            # (milestone_posts or recent_posts has it). GUARD_DEC04: a
+            # sealed-but-unposted level (BAGENT 3X: held on no-live-data,
+            # seal landed meanwhile, then marked "posted" without ever
+            # posting) must NOT be marked posted - fall through and post
+            # it, or the alert is lost forever.
+            # QUEUE_UNBLOCK_DEC02
+            _sealed_posts = milestone_posts.get(call_key, {}) or {}
+            _sealed_rp = (_state.get("recent_posts") or {}).get(
+                f"{call_key}:{x_val}")
+            _really_posted = (
+                str(x_val) in _sealed_posts or x_val in _sealed_posts
+                or (_sealed_rp
+                    and time.time() - float(_sealed_rp or 0) < 1800))
+            if _really_posted:
+                if not (claim and claim.get("state") == "posted"):
+                    _xalert_claim_set(queue_key, "posted", {"x_val": x_val})
+                return False
+            logger.info(f"xalert: sealed-but-unposted {x_val}X "
+                        f"{call.get('symbol', '?')} - posting it now")
         record_only = bool(entry.get("record_only", False))
         cur_fmt = entry.get("ms_mc_fmt", "N/A")
-        _xalert_claim_set(queue_key, "sealing", {"x_val": x_val})
+        # VIP_DEC04 near-miss: monbot verified this peak at/above the level
+        # (entry peak_ratio >= x_val) but live at queue time slipped
+        # marginally under it (e.g. 3.95 vs 4.0). A verified peak is not a
+        # dump — POST it instead of silent-recording it. A truly dumped/dead
+        # token (fresh GUARD live far under the level) still gets discarded
+        # by the GUARD below. Stale entries (>15 min since detection) are
+        # NOT promoted: their queue-time live is no longer fresh.
+        if record_only:
+            try:
+                _nm_peak = float(entry.get("peak_ratio") or 0)
+                _nm_live = float(entry.get("live_ratio") or 0)
+                _nm_det = str(entry.get("detected_at") or "")
+                _nm_age = ((datetime.utcnow() - datetime.fromisoformat(_nm_det.replace("Z", ""))).total_seconds()
+                           if _nm_det else 1e9)
+            except Exception:
+                _nm_peak, _nm_live, _nm_age = 0.0, 0.0, 1e9
+            if _nm_peak >= x_val and _nm_live >= x_val * 0.9 and _nm_age <= 900:
+                logger.info(f"xalert: near-miss {x_val}X {call.get('symbol', '?')} peak {_nm_peak:.2f}x "
+                            f"live {_nm_live:.2f}x — posting from verified peak (not silent)")
+                record_only = False
+        _xalert_claim_set(queue_key, "sealing",
+                              {"x_val": x_val, "discards": _prev_discards})
         # Seal FIRST (outbox) + GUARD fetch in parallel; post only after
         # the seal ack lands (or give up this pass and retry - never post
         # unsealed).
@@ -5469,28 +5848,161 @@ async def _xalert_process_entry(bot, entry):
             live = await guard_task
         except Exception:
             live = None
+        if not live:
+            # PERM_DEC04: a peak-sealed record_only entry must still be
+            # recorded silently even with no live data right now — the
+            # peak was already verified by monbot. Only a normal alert
+            # is held for live data (dead-token guard).
+            if record_only:
+                logger.info(f"xalert: peak-sealed {x_val}X "
+                            f"{call.get('symbol', '?')} - no live data, "
+                            f"recording silently from the verified peak")
+            else:
+                # GUARD_DEAD_DEC01: no live data at all — never post unverified.
+                logger.warning(f"xalert: GUARD no-live-data {x_val}X "
+                               f"{call.get('symbol', '?')} - hold, retry next pass")
+                return False
         if live:
             try:
                 live_mc = float((live or {}).get("mcap", 0) or 0)
                 entry_mc = float(call.get("entry_mc", 0) or 0)
             except (TypeError, ValueError):
                 live_mc, entry_mc = 0.0, 0.0
-            if entry_mc > 0 and live_mc > 0 and (live_mc / entry_mc) < x_val:
-                logger.info(f"xalert: GUARD discard {x_val}X "
-                            f"{call.get('symbol', '?')} live {live_mc / entry_mc:.2f}x")
-                _xalert_claim_set(queue_key, "discarded")
+            # GUARD_PRICE_DEC04 (BAGENT): DexScreener marketCap can be
+            # stale/manipulated while priceUsd keeps updating (~15x
+            # disagreement: MC 0.29x vs price 4.24x). Monbot already applies
+            # this rule in _verified_live_ratio (price wins on direction
+            # conflict or a >3x pump divergence); the GUARD re-check must
+            # use the same rule instead of trusting MC alone.
+            try:
+                _live_price = float((live or {}).get("price", 0) or 0)
+                _entry_price = float(call.get("entry_price", 0) or 0)
+            except (TypeError, ValueError):
+                _live_price, _entry_price = 0.0, 0.0
+            _price_ratio = (_live_price / _entry_price
+                            if _entry_price > 0 and _live_price > 0 else 0.0)
+            _mc_ratio = (live_mc / entry_mc
+                         if entry_mc > 0 and live_mc > 0 else 0.0)
+            # GUARD_XCAP_DEC01: absurd live X (>1000x) is a dust-entry
+            # artifact (post 120986, UM token). Never post it - unless the
+            # price says otherwise (an MC-only absurdity is the same
+            # stale/manipulated field as BAGENT, in the other direction).
+            if _mc_ratio > 1000 and (_price_ratio <= 0 or _price_ratio > 1000):
+                logger.info(f"xalert: GUARD XCAP discard {x_val}X "
+                            f"{call.get('symbol', '?')} live {_mc_ratio:.0f}x > 1000x")
+                _xalert_claim_set(queue_key, "discarded",
+                                  {"x_val": x_val,
+                                   "discards": _prev_discards + 1})
+                if _prev_discards + 1 < 3:
+                    sent_milestones.get(call_key, set()).discard(x_val)
+                    _save_milestones()
                 return False
+            # PERM_DEC04 (peak-sealed): a token that hit 2-3x in ~1s and
+            # dumped is a REAL peak — post it (or record it silently if
+            # record_only). Only discard a rugged/dead token (live < 0.5x
+            # the level). The old 0.8x discard deleted real peaks.
+            _live_ratio = _mc_ratio
+            if _price_ratio > 0 and _mc_ratio > 0:
+                _dir_conflict = ((_price_ratio < 0.97 and _mc_ratio > 1.03)
+                                 or (_price_ratio > 1.03 and _mc_ratio < 0.97))
+                _pump_div = _mc_ratio >= 2 and _mc_ratio > _price_ratio * 3
+                if _dir_conflict or _pump_div:
+                    logger.info(f"xalert: GUARD MC/price disagree {x_val}X "
+                                f"{call.get('symbol', '?')} mc {_mc_ratio:.2f}x "
+                                f"price {_price_ratio:.2f}x - trusting price")
+                    _live_ratio = _price_ratio
+            # WATCH_DEC04: near-miss promotion on FRESH price. Monbot's
+            # queued live_ratio is MC-first; on pumpfun migrations the
+            # supply basis changes (2.66B bonding-curve -> 1B real) so
+            # DexScreener MC understates the price move ~2.7x (Goonberg:
+            # MC live 8.75x while price live 20-25x). A verified peak at
+            # the level + fresh price still at/near the level is a real
+            # alert, not a dump - promote it to post instead of silent
+            # record. Same 15-min age cap as the VIP_DEC04 near-miss rule.
+            if record_only and _price_ratio >= x_val * 0.9:
+                try:
+                    _pm_peak = float(entry.get("peak_ratio") or 0)
+                    _pm_det = str(entry.get("detected_at") or "")
+                    _pm_age = ((datetime.utcnow() - datetime.fromisoformat(_pm_det.replace("Z", ""))).total_seconds()
+                               if _pm_det else 1e9)
+                except Exception:
+                    _pm_peak, _pm_age = 0.0, 1e9
+                if _pm_peak >= x_val and _pm_age <= 900:
+                    logger.info(f"xalert: near-miss {x_val}X {call.get('symbol', '?')} peak {_pm_peak:.2f}x "
+                                f"price-live {_price_ratio:.2f}x (mc-live {_mc_ratio:.2f}x) - posting from verified peak")
+                    record_only = False
+            if entry_mc > 0 and live_mc > 0 and _live_ratio < x_val * 0.8:
+                if record_only:
+                    logger.info(f"xalert: peak-sealed {x_val}X "
+                                f"{call.get('symbol', '?')} live {_live_ratio:.2f}x "
+                                f"- recording silently from the verified peak")
+                elif _live_ratio < x_val * 0.5:
+                    logger.info(f"xalert: GUARD discard {x_val}X "
+                                f"{call.get('symbol', '?')} live {_live_ratio:.2f}x "
+                                f"(mc {_mc_ratio:.2f}x price {_price_ratio:.2f}x "
+                                f"queued {float(entry.get('live_ratio') or 0):.2f}x)")
+                    _xalert_claim_set(queue_key, "discarded",
+                                      {"x_val": x_val,
+                                       "discards": _prev_discards + 1})
+                    if _prev_discards + 1 < 3:
+                        # GUARD_DEC04: a discard must not poison the level
+                        # - unseal so monbot re-detects it. Capped at 3
+                        # discards: a token dead by price too stays sealed.
+                        sent_milestones.get(call_key, set()).discard(x_val)
+                        _save_milestones()
+                    return False
+                else:
+                    logger.info(f"xalert: peak-sealed {x_val}X "
+                                f"{call.get('symbol', '?')} live {_live_ratio:.2f}x "
+                                f"- posting from the verified peak")
         if not acked:
             # Main bot has not applied the seal yet (down / slow). Do NOT
             # post. The recovery pass retries; the seal request is already
             # in the outbox and is idempotent.
             logger.warning(f"xalert: seal ack timeout {x_val}X {call_key} - retry next pass")
             return False
+        # XALERTBOT_AUDIT_NOV30: EXACT milestone MC - the post must show
+        # entry -> entry*X (2K -> 4K), never the live MC (4.3K). Live MC is
+        # only a fallback when entry_mc is unknown.
+        try:
+            _em = float(call.get("entry_mc", 0) or 0)
+        except Exception:
+            _em = 0.0
+        if _em > 0:
+            cur_fmt = fmt_mc(_em * x_val)
+        else:
+            try:
+                _live_mc = float((live or {}).get("mcap", 0) or 0)
+            except Exception:
+                _live_mc = 0.0
+            if _live_mc > 0:
+                cur_fmt = fmt_mc(_live_mc)
+        # DUP_POSTING_GUARD_DEC01: claim the send so a concurrent recovery
+        # pass cannot post the same level too (129322 -> 129323).
+        _xalert_claim_set(queue_key, "posting", {"x_val": x_val})
         ok = await _xalert_send_posted(bot, call_key, call, x_val, cur_fmt, record_only)
         if ok:
             _xalert_claim_set(queue_key, "posted", {"x_val": x_val})
-            logger.info(f"xalert: posted {x_val}X {call.get('symbol', '?')} "
-                        f"@{call.get('channel', '?')}")
+            # DUP_RECOVERY_GUARD2_DEC01: the live path never calls
+            # send_alert(), so E2 never recorded this post and the
+            # recovery pass re-posted it (129220 -> 129221). Record
+            # it here too, same key/format as E2.
+            try:
+                _rp = _state.setdefault("recent_posts", {})
+                _rp[f"{call_key}:{x_val}"] = time.time()
+                _cut = time.time() - 1800
+                for _k in [k for k, v in _rp.items()
+                          if float(v or 0) < _cut]:
+                    _rp.pop(_k, None)
+                _xalert_state_save()
+            except Exception:
+                pass
+            if ok == "silent":
+                logger.info(f"xalert: recorded (silent, no channel post) {x_val}X {call.get('symbol', '?')} "
+                            f"@{call.get('channel', '?')}")
+            else:
+                logger.info(f"xalert: posted {x_val}X {call.get('symbol', '?')} "
+                            f"@{call.get('channel', '?')}")
             return True
         # send failed. Held in pending_media_alerts -> the 15s retry loop
         # owns it now. Otherwise the recovery pass retries it (up to 3x),
@@ -5519,6 +6031,11 @@ async def _xalert_recovery_pass(bot):
             st = claim.get("state")
             if st == "posted" or st == "discarded":
                 continue
+            # DUP_POSTING_GUARD_DEC01: another sender is already posting
+            # this level. A stale "posting" (>180s) means it crashed, so
+            # the recovery retries it below.
+            if st == "posting" and now - float(claim.get("at", 0) or 0) < 180:
+                continue
             if now - float(claim.get("at", 0) or 0) < 10:
                 continue
             try:
@@ -5532,6 +6049,19 @@ async def _xalert_recovery_pass(bot):
                 continue
             if st == "held":
                 continue  # pending-media loop owns it
+            # DUP_RECOVERY_GUARD_DEC01: already posted by THIS
+            # bot recently? The main bot milestone_posts.json
+            # can lag (outbox / blocked main bot), so a
+            # just-posted milestone looks unposted and the
+            # recovery re-posts it (129196 -> 129197). The
+            # local recent-posts record is the truth here.
+            try:
+                _rp = (_state.get("recent_posts") or {}).get(f"{call_key}:{x_val}")
+                if _rp and now - float(_rp) < 1800:
+                    _xalert_claim_set(queue_key, "posted", {"x_val": x_val})
+                    continue
+            except Exception:
+                pass
             # Already posted (post id recorded by the main bot)? Then done.
             posts = milestone_posts.get(call_key, {}) or {}
             if str(x_val) in posts or x_val in posts:
@@ -5553,10 +6083,23 @@ async def _xalert_recovery_pass(bot):
                 _xalert_claim_set(queue_key, "sealing",
                                   {"x_val": x_val, "tries": tries + 1})
                 continue
+            # XALERTBOT_AUDIT_NOV30: EXACT milestone MC first (entry*X);
+            # peak_mc only when entry is unknown.
+            _rec_cur = "N/A"
+            try:
+                _em = float(call.get("entry_mc", 0) or 0)
+                _pk = float(call.get("peak_mc", 0) or 0)
+                if _em > 0:
+                    _rec_cur = fmt_mc(_em * x_val)
+                elif _pk > 0:
+                    _rec_cur = fmt_mc(_pk)
+            except Exception:
+                pass
+            # DUP_POSTING_GUARD_DEC01: claim the send so a concurrent live
+            # post cannot post the same level too.
+            _xalert_claim_set(queue_key, "posting", {"x_val": x_val})
             ok = await _xalert_send_posted(
-                bot, call_key, call, x_val,
-                fmt_mc(float(call.get("peak_mc", 0) or 0)) if float(call.get("peak_mc", 0) or 0) > 0 else "N/A",
-                False)
+                bot, call_key, call, x_val, _rec_cur, False)
             if ok:
                 _xalert_claim_set(queue_key, "posted", {"x_val": x_val})
                 logger.info(f"xalert: recovery posted {x_val}X {call_key}")
@@ -5623,12 +6166,25 @@ async def _xalert_process_intake(bot):
                 _save_milestones()
             except Exception as e:
                 logger.warning(f"xalert: {typ} seal failed {call_key}: {e}")
+            # XALERTBOT_AUDIT_NOV30: claim "sealing" BEFORE the wait, so a
+            # seal-ack timeout no longer loses this request - the recovery
+            # pass retries it instead of the line being skipped forever.
+            _xalert_claim_set(f"{call_key}:{x_val}:x", "sealing", {"x_val": x_val})
             acked = await _xalert_wait_seal(call_key, x_val, timeout=5.0)
             if not acked:
                 logger.warning(f"xalert: forcex seal ack timeout {x_val}X {call_key}")
                 continue
-            peak_mc = float(req.get("peak_mc", 0) or 0)
-            cur_fmt = fmt_mc(peak_mc) if peak_mc > 0 else "N/A"
+            # XALERTBOT_AUDIT_NOV30: EXACT milestone MC (entry*X), not
+            # the request's peak_mc (0 -> "N/A").
+            try:
+                _em = float(call.get("entry_mc", 0) or 0)
+            except Exception:
+                _em = 0.0
+            if _em > 0:
+                cur_fmt = fmt_mc(_em * x_val)
+            else:
+                peak_mc = float(req.get("peak_mc", 0) or 0)
+                cur_fmt = fmt_mc(peak_mc) if peak_mc > 0 else "N/A"
             ok = await _xalert_send_posted(bot, call_key, call, x_val, cur_fmt, False)
             if ok:
                 _xalert_claim_set(f"{call_key}:{x_val}:x", "posted", {"x_val": x_val})
@@ -5657,7 +6213,7 @@ async def _xalert_queue_loop(bot, work_q):
                                      key=lambda e: str(e.get("detected_at", "")))
                 except Exception:
                     entries = list(queue.values())
-                for entry in entries[:10]:
+                for entry in entries[:25]:  # PERM_DEC04: 10->25 per pass
                     if not isinstance(entry, dict):
                         continue
                     if entry.get("type", "x") != "x":
@@ -5703,7 +6259,7 @@ async def _xalert_intake_loop(bot):
 
 async def _xalert_pending_loop(bot):
     while True:
-        await asyncio.sleep(15.0)
+        await asyncio.sleep(3.0)  # PERM_DEC04: pending-media retry 15s->3s
         try:
             _xalert_reload_main_data()
             await pending_media_job(_SimpleNamespace(bot=bot))
@@ -5773,13 +6329,15 @@ async def _amain():
         await _xalert_recovery_pass(bot)
     except Exception as e:
         logger.warning(f"xalertbot: startup recovery failed: {e}")
-    work_q = asyncio.Queue(maxsize=50)
+    work_q = asyncio.Queue(maxsize=200)  # PERM_DEC04: 50->200
     in_flight = set()
     logger.info("xalertbot LIVE - X-alert posting off the main bot "
                 f"(queue={MONBOT_QUEUE_FILE}, userbot={'on' if userbot_client else 'OFF - Bot API fallback'})")
     await asyncio.gather(
         _xalert_queue_loop(bot, work_q),
         _xalert_worker(bot, work_q, in_flight),
+        _xalert_worker(bot, work_q, in_flight),
+        _xalert_worker(bot, work_q, in_flight),  # PERM_DEC04: workers 2->4
         _xalert_worker(bot, work_q, in_flight),
         _xalert_intake_loop(bot),
         _xalert_pending_loop(bot),
@@ -5799,3 +6357,15 @@ def main():
 if __name__ == "__main__":
     main()
 
+
+# HYPE_CHAIN_BOTS_NOV30 applied
+
+# HYPE_CHAIN_SUPPORT_NOV30 applied
+
+# MONAD_CHAIN_BOTS_NOV30 applied
+
+# MONAD_CHAIN_SUPPORT_NOV30 applied
+
+# ELYSIUM_CHAIN_BOTS_NOV30 applied
+
+# ELYSIUM_CHAIN_SUPPORT_NOV30 applied
